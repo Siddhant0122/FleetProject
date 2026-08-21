@@ -36,7 +36,7 @@ FROM python:3.12-slim AS runtime
 # implements the wire protocol in pure Python/Cython and needs no client
 # library. psycopg[binary] (used only by Alembic) bundles its own.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin fleet
 
