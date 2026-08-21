@@ -18,6 +18,7 @@ error text that would help someone map the deployment.
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Response, status
@@ -39,6 +40,14 @@ class HealthResponse(ApiModel):
     status: str
     environment: str
     time: datetime
+    #: Which build is actually running.
+    #
+    # Added because there was no way to tell from outside. A failed deploy leaves
+    # the *previous* build serving traffic, so the platform can report a failure
+    # while /health and /ready both answer perfectly -- and every symptom then
+    # looks like a code bug rather than "you are talking to last week's code".
+    # Diagnosing that cost real time; one field prevents it recurring.
+    commit: str
 
 
 class ReadyResponse(ApiModel):
@@ -47,12 +56,27 @@ class ReadyResponse(ApiModel):
     time: datetime
 
 
+def _running_commit() -> str:
+    """The deployed commit, from whichever variable the platform provides.
+
+    Render sets RENDER_GIT_COMMIT, Fly sets FLY_IMAGE_REF, and a plain Docker
+    build can pass GIT_COMMIT. Falling back to "unknown" rather than raising:
+    a liveness probe must never fail because build metadata is absent.
+    """
+    for variable in ("RENDER_GIT_COMMIT", "GIT_COMMIT", "SOURCE_COMMIT", "FLY_IMAGE_REF"):
+        value = os.getenv(variable)
+        if value:
+            return value[:12]
+    return "unknown"
+
+
 @router.get("/health", response_model=HealthResponse, summary="Liveness probe")
 async def health(settings: SettingsDep) -> HealthResponse:
     return HealthResponse(
         status="ok",
         environment=settings.ENVIRONMENT.value,
         time=datetime.now(timezone.utc),
+        commit=_running_commit(),
     )
 
 
