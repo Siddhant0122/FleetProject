@@ -38,7 +38,13 @@ fi
 # ---------------------------------------------------------------------------
 # Optional first-boot admin
 #
-# SEED_ADMIN_ON_START=true creates the super admin if it does not already exist.
+# Creates the super admin if it does not already exist. Defaults to ENABLED.
+#
+# Opt-out rather than opt-in, because relying on the platform to sync a new
+# blueprint key is exactly what failed here: the code shipped, the variable
+# never appeared on the service, and the deployment stayed unusable with no
+# error anywhere. A default that needs no configuration cannot be defeated by
+# a config-propagation gap. Set SEED_ADMIN_ON_START=false to disable.
 #
 # This exists because a shell is a PAID feature on most platforms (Render free
 # instances have none), which otherwise leaves no way to create the first
@@ -55,7 +61,7 @@ fi
 # deployment unusable, but so does refusing to start -- and this way the error is
 # visible in the log while /health and the REST API still work.
 # ---------------------------------------------------------------------------
-if [ "${SEED_ADMIN_ON_START:-false}" = "true" ]; then
+if [ "${SEED_ADMIN_ON_START:-true}" = "true" ]; then
     echo "[entrypoint] ensuring the super admin exists"
     if python -m scripts.seed --admin-only --force; then
         echo "[entrypoint] admin seed completed"

@@ -124,6 +124,20 @@ async def _ensure_super_admin(session, hasher, settings) -> User:  # noqa: ANN00
         logger.info("super admin already exists", extra={"email": email})
         return existing
 
+    # A known default password on a public deployment is worse than no admin at
+    # all, so say so loudly. Not fatal: refusing to seed would leave the platform
+    # with no way in, which is the problem this is solving.
+    if (
+        settings.ENVIRONMENT.is_production
+        and settings.SEED_SUPER_ADMIN_PASSWORD == "ChangeMe123!"
+    ):
+        logger.warning(
+            "creating the super admin with the BUILT-IN DEFAULT password. "
+            "Set SEED_SUPER_ADMIN_PASSWORD, or change it immediately after "
+            "first login.",
+            extra={"email": email},
+        )
+
     user = User(
         organization_id=None,  # the CHECK constraint requires NULL for this role
         email=email,
