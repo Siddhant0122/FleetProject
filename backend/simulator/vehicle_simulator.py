@@ -53,6 +53,7 @@ import json
 import math
 import random
 import signal
+import ssl
 import sys
 import time
 import uuid
@@ -69,6 +70,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.core.config import get_settings  # noqa: E402
 
 EARTH_RADIUS_M = 6_371_008.8
+
+#: Used when composing multi-line diagnostics.
+NEWLINE = chr(10)
 
 
 # --------------------------------------------------------------------------- #
@@ -310,7 +314,7 @@ class FleetSimulator:
             )
 
         # Fetch full geometry for each route (the list endpoint omits it on
-        # purpose — see api/routes/routes.py).
+        # purpose -- see api/routes/routes.py).
         geometries: list[tuple[str, list[tuple[float, float]]]] = []
         for summary in route_summaries:
             detail = self._client.get(
@@ -356,7 +360,7 @@ class FleetSimulator:
         """Start a trip for every idle vehicle (``--auto-trip``).
 
         A 409 ``duplicate_active_trip`` is treated as success: it means the
-        vehicle is already running, which is the state we wanted.  That is the
+        vehicle is already running, which is the state we wanted. That is the
         idempotency guarantee being relied on rather than worked around.
         """
         for vehicle in self._vehicles.values():
@@ -392,7 +396,7 @@ class FleetSimulator:
     def refresh_trip_state(self) -> None:
         """Re-read which vehicles are on a trip.
 
-        This is the client-side half of the trip gate.  It also picks up trips
+        This is the client-side half of the trip gate. It also picks up trips
         started or stopped from the dashboard, so a reviewer can press Stop and
         watch the simulator go quiet.
         """
@@ -401,7 +405,7 @@ class FleetSimulator:
                 f"{self._api}/api/v1/vehicles?limit=200", headers=self._headers()
             )
             if response.status_code == 401:
-                # Token expired mid-run (default TTL 60 min).  Re-login rather
+                # Token expired mid-run (default TTL 60 min). Re-login rather
                 # than dying, so a long demo does not need babysitting.
                 print("[api] token expired; re-authenticating")
                 self.login()
@@ -419,7 +423,7 @@ class FleetSimulator:
             if now_active != vehicle.active_trip:
                 print(
                     f"[sim] {vehicle.device_code} trip "
-                    f"{'started' if now_active else 'stopped'} — "
+                    f"{'started' if now_active else 'stopped'} - "
                     f"{'publishing' if now_active else 'going quiet'}"
                 )
             vehicle.active_trip = now_active
@@ -435,13 +439,47 @@ class FleetSimulator:
             client.username_pw_set(
                 self._settings.MQTT_USERNAME, self._settings.MQTT_PASSWORD or None
             )
+
+        # TLS, mirroring workers/mqtt_consumer.py. This was missing originally,
+        # which meant the simulator could not reach any broker that requires
+        # TLS -- HiveMQ Cloud and EMQX Cloud both mandate it on 8883, so the
+        # connect failed with a bare timeout and no hint that the transport was
+        # the problem.
+        #
+        # ca_certs is left unset on purpose: paho then loads the system trust
+        # store, which already contains the public CAs these brokers use.
+        # Bundling a CA file would mean shipping a certificate that expires.
+        if self._settings.MQTT_TLS_ENABLED:
+            client.tls_set(
+                cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT
+            )
+
         client.reconnect_delay_set(min_delay=1, max_delay=30)
-        client.connect(self._settings.MQTT_BROKER, self._settings.MQTT_PORT, 60)
+
+        try:
+            client.connect(self._settings.MQTT_BROKER, self._settings.MQTT_PORT, 60)
+        except Exception as exc:
+            # Fail with something actionable. The three things that actually go
+            # wrong here are a missing TLS flag, missing credentials and a
+            # blocked port, and a raw socket error names none of them.
+            hint = [
+                f"[mqtt] could not connect to {self._settings.MQTT_BROKER}:"
+                f"{self._settings.MQTT_PORT} ({type(exc).__name__}: {exc})",
+                f"        MQTT_TLS_ENABLED={self._settings.MQTT_TLS_ENABLED}, "
+                f"username={'set' if self._settings.MQTT_USERNAME else 'EMPTY'}",
+                "        Managed brokers (HiveMQ Cloud, EMQX Cloud) require TLS "
+                "on port 8883 AND a username/password. Check MQTT_TLS_ENABLED, "
+                "MQTT_USERNAME and MQTT_PASSWORD in .env.",
+            ]
+            raise SystemExit(NEWLINE.join(hint)) from exc
+
         client.loop_start()
         self._mqtt = client
         print(
-            f"[mqtt] connected to {self._settings.MQTT_BROKER}:"
-            f"{self._settings.MQTT_PORT}  prefix={self._settings.MQTT_TOPIC_PREFIX}"
+            f"[mqtt] connecting to {self._settings.MQTT_BROKER}:"
+            f"{self._settings.MQTT_PORT} "
+            f"(tls={'on' if self._settings.MQTT_TLS_ENABLED else 'off'})  "
+            f"prefix={self._settings.MQTT_TOPIC_PREFIX}"
         )
 
     def publish(self, vehicle: SimulatedVehicle, payload: dict[str, Any]) -> None:
