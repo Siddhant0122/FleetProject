@@ -36,6 +36,37 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Optional first-boot admin
+#
+# SEED_ADMIN_ON_START=true creates the super admin if it does not already exist.
+#
+# This exists because a shell is a PAID feature on most platforms (Render free
+# instances have none), which otherwise leaves no way to create the first
+# account: the API has no public registration by design, so a fresh deployment
+# is unreachable. The alternatives are worse -- a bootstrap HTTP endpoint would
+# be a permanent unauthenticated privilege-escalation surface, and baking a
+# default account into the migration would make it impossible to opt out of.
+#
+# Safe to leave on: the seeder is idempotent (it looks the admin up by email
+# first) and --admin-only means it never creates the demo tenants. It reads
+# SEED_SUPER_ADMIN_EMAIL and SEED_SUPER_ADMIN_PASSWORD from the environment.
+#
+# Failure is logged but does NOT abort startup. A missing admin makes the
+# deployment unusable, but so does refusing to start -- and this way the error is
+# visible in the log while /health and the REST API still work.
+# ---------------------------------------------------------------------------
+if [ "${SEED_ADMIN_ON_START:-false}" = "true" ]; then
+    echo "[entrypoint] ensuring the super admin exists"
+    if python -m scripts.seed --admin-only --force; then
+        echo "[entrypoint] admin seed completed"
+    else
+        echo "[entrypoint] WARNING: admin seed failed. The API will start, but"
+        echo "[entrypoint] you will not be able to log in. Check"
+        echo "[entrypoint] SEED_SUPER_ADMIN_EMAIL and SEED_SUPER_ADMIN_PASSWORD."
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Proxy trust
 #
 # Passed through the environment rather than as --forwarded-allow-ips '*'.

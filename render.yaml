@@ -109,6 +109,17 @@ services:
       - key: RUN_WORKERS
         value: "true"
 
+      # Creates the super admin on first boot. Necessary because a shell is a
+      # PAID feature on Render, so a free instance has no other way to create the
+      # first account -- the API has no public registration by design, which would
+      # otherwise leave a fresh deployment permanently unreachable.
+      #
+      # Idempotent and --admin-only, so it never creates demo tenants and does
+      # nothing on subsequent boots. Safe to leave enabled; set it to false once
+      # the account exists if you prefer.
+      - key: SEED_ADMIN_ON_START
+        value: "true"
+
       # --- MQTT: set these to your broker ---------------------------------
       # sync:false means Render prompts for the value instead of storing it in
       # git.
