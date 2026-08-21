@@ -169,6 +169,41 @@ class Settings(BaseSettings):
         RateLimitPolicy.parse(value)  # raises on malformed spec -> boot fails fast
         return value
 
+    @field_validator("MQTT_TOPIC_PREFIX")
+    @classmethod
+    def _validate_mqtt_topic_prefix(cls, value: str) -> str:
+        """Reject anything that cannot appear in an MQTT topic filter.
+
+        The prefix is interpolated into a subscription filter
+        (``<prefix>/telemetry/+``). MQTT reserves ``+`` (single-level wildcard)
+        and ``#`` (multi-level wildcard), and each must occupy an *entire* level
+        -- so a prefix containing either produces an invalid filter that paho
+        refuses with a bare ``ValueError: Invalid subscription filter.``
+
+        That failure used to surface inside the on_connect callback at runtime:
+        the API came up healthy, the broker connected, and telemetry ingestion
+        was silently dead because the subscribe never succeeded. This check moves
+        it to boot, where it is one obvious error instead of a working-looking
+        deployment that ingests nothing.
+
+        Concretely: a platform that auto-generates this value (Render
+        ``generateValue: true``) can emit base64-ish output containing ``+`` or
+        ``/``, which is exactly how this was found.
+        """
+        prefix = value.strip()
+        if not prefix:
+            raise ValueError("MQTT_TOPIC_PREFIX must not be empty")
+        illegal = {ch for ch in prefix if not (ch.isalnum() or ch in "-_.")}
+        if illegal:
+            raise ValueError(
+                "MQTT_TOPIC_PREFIX may only contain letters, digits, '-', '_' "
+                f"and '.'; found {sorted(illegal)!r}. MQTT reserves '+' and '#' "
+                "as wildcards and '/' as the level separator, so any of those "
+                "makes the subscription filter invalid. Do not auto-generate "
+                "this value: pick something like 'fleet-prod-7f3a9c'."
+            )
+        return prefix
+
     @field_validator("MQTT_QOS")
     @classmethod
     def _validate_mqtt_qos(cls, value: int) -> int:

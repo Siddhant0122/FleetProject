@@ -84,8 +84,20 @@ services:
         generateValue: true
       # Namespaces MQTT topics. Critical on a shared public broker: without a
       # unique prefix you read, and are polluted by, every other deployment.
+      #
+      # NOT generateValue. Render's generated values are base64-ish and can
+      # contain '+' or '/', both of which are illegal in an MQTT topic filter
+      # ('+' is the single-level wildcard, '/' the level separator). A generated
+      # value containing one made paho reject the subscription with
+      # "Invalid subscription filter" inside the on_connect callback -- the API
+      # stayed healthy and ingestion was silently dead. Settings now refuses such
+      # a value at boot, so this would fail the deploy rather than half-work, but
+      # the right fix is to supply a safe value.
+      #
+      # Use letters, digits, '-', '_' or '.' only, e.g. fleet-prod-7f3a9c.
+      # It must MATCH on every publisher, including the simulator.
       - key: MQTT_TOPIC_PREFIX
-        generateValue: true
+        sync: false
 
       # --- runtime --------------------------------------------------------
       # production enables the strict boot checks (real JWT secret, no wildcard

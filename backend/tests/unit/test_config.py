@@ -283,3 +283,60 @@ class TestManagedProviderDatabaseUrls:
             DATABASE_URL="postgresql://u:p@host:5432/db?sslmode=require"
         )
         assert "sslmode=require" in settings.alembic_url
+
+
+class TestMqttTopicPrefixValidation:
+    """The prefix is interpolated into a subscription filter, so it must be a
+    legal MQTT topic level.
+
+    Regression guard for a production failure: Render's ``generateValue: true``
+    emitted a base64-ish string containing ``+``, which is the MQTT single-level
+    wildcard and must occupy an entire level. paho rejected the filter with a
+    bare ``ValueError: Invalid subscription filter.`` *inside the on_connect
+    callback*, where it propagated nowhere useful — the broker stayed connected,
+    the API reported healthy, and telemetry ingestion was silently dead.
+
+    Validating at boot converts that into one obvious startup error.
+    """
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["fleet-prod-7f3a9c", "fleet_demo", "fleet.demo.1", "ABC123", "a"],
+    )
+    def test_safe_prefixes_are_accepted(self, prefix: str) -> None:
+        assert make_settings(MQTT_TOPIC_PREFIX=prefix).MQTT_TOPIC_PREFIX == prefix
+
+    @pytest.mark.parametrize(
+        ("prefix", "why"),
+        [
+            ("aB3+xY9z", "single-level wildcard"),
+            ("aB3#xY9z", "multi-level wildcard"),
+            ("aB3/xY9z", "level separator"),
+            ("has space", "whitespace"),
+            ("", "empty"),
+            ("   ", "whitespace only"),
+        ],
+    )
+    def test_unsafe_prefixes_are_refused_at_boot(self, prefix: str, why: str) -> None:
+        with pytest.raises(ValueError, match="MQTT_TOPIC_PREFIX"):
+            make_settings(MQTT_TOPIC_PREFIX=prefix)
+
+    def test_the_resulting_filter_is_one_paho_accepts(self) -> None:
+        """The assertion that actually matters.
+
+        Checking the characters alone would not prove the filter is valid; this
+        hands the built topic to paho itself, which is what rejected it in
+        production.
+        """
+        import paho.mqtt.client as mqtt
+
+        settings = make_settings(MQTT_TOPIC_PREFIX="fleet-prod-7f3a9c")
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        # Raises ValueError for an invalid filter; the connection state is
+        # irrelevant because validation happens before any network use.
+        client.subscribe(settings.mqtt_telemetry_topic_wildcard, qos=1)
+
+    def test_a_generated_looking_value_would_have_been_caught(self) -> None:
+        """The specific shape that broke production."""
+        with pytest.raises(ValueError, match="MQTT_TOPIC_PREFIX"):
+            make_settings(MQTT_TOPIC_PREFIX="k3Jd+2fLm9Qp/xR7")

@@ -230,7 +230,26 @@ class MqttConsumer:
         # a fresh session, and a subscription registered only at boot would be
         # silently lost after the first network blip — the classic "ingestion
         # stopped and nothing logged an error" failure.
-        client.subscribe(topic, qos=self._settings.MQTT_QOS)
+        # Guarded because this runs inside a paho callback. An exception here
+        # does not propagate anywhere useful: paho logs it, the connection stays
+        # up, and ingestion is silently dead with the API still reporting
+        # healthy. Settings now rejects a malformed prefix at boot, so this is
+        # defence in depth -- but a silent no-subscribe is bad enough to warrant
+        # both.
+        try:
+            client.subscribe(topic, qos=self._settings.MQTT_QOS)
+        except ValueError as exc:
+            logger.error(
+                "INGESTION DISABLED: broker connected but the subscription "
+                "filter was rejected, so no telemetry will be received",
+                extra={
+                    "mqtt_topic": topic,
+                    "mqtt_topic_prefix": self._settings.MQTT_TOPIC_PREFIX,
+                    "error": str(exc),
+                },
+            )
+            return
+
         logger.info(
             "mqtt connected and subscribed",
             extra={"mqtt_topic": topic, "mqtt_qos": self._settings.MQTT_QOS},
