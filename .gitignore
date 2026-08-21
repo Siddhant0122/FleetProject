@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+# Public build-time config for the frontend, not a secret: the API origin the
+# browser is told to call. Committed so the production build never depends on a
+# platform env var reaching the build step.
+!frontend/.env.production
 *.pem
 *.key
 
