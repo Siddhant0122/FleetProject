@@ -313,6 +313,43 @@ class TestIdempotency:
 
 
 class TestRollups:
+    async def test_distance_actually_accumulates(
+        self, db_session, redis_client, integration_settings, tenant_a
+    ) -> None:
+        """Regression: the odometer was permanently stuck at 0.
+
+        ``_distance_delta`` used to run *after* the insert, so
+        ``get_last_for_trip`` (newest by recorded_at) returned the reading just
+        written. Elapsed time was therefore always zero and the plausibility
+        guard returned 0.0 every time.
+
+        Nothing caught it: the other tests assert counts and route distance, and
+        a "distance > 0" assertion did not exist. It was only visible by looking
+        at real data in a deployment. This test is that assertion.
+        """
+        trip = await start_trip(db_session, tenant_a, with_route=False)
+        service = build_pipeline(db_session, redis_client, integration_settings)
+        base = datetime.now(timezone.utc)
+
+        for index, (longitude, latitude) in enumerate(DEMO_ROUTE_POINTS):
+            await service.ingest(
+                topic_vehicle_id=tenant_a.vehicle.id,
+                payload=payload(
+                    latitude, longitude, timestamp=_iso_offset(base, index * 60)
+                ),
+            )
+            await db_session.commit()
+
+        stored = (
+            await db_session.execute(select(Trip).where(Trip.id == trip.id))
+        ).scalar_one()
+        assert stored.telemetry_count == len(DEMO_ROUTE_POINTS)
+        assert stored.distance_meters > 0, (
+            "trip odometer did not accumulate; the distance delta is probably "
+            "being computed after the insert again"
+        )
+
+
     async def test_distance_accumulates_between_consecutive_readings(
         self, db_session, redis_client, integration_settings, tenant_a
     ) -> None:

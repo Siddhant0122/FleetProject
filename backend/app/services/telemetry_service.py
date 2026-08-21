@@ -181,6 +181,20 @@ class TelemetryService:
         #     stored on the row itself) ---------------------------------------
         outcome = await self._deviations.evaluate_reading(trip, reading, now=now)
 
+        # --- distance delta, computed BEFORE the insert --------------------
+        #
+        # Order matters and got this wrong once. ``get_last_for_trip`` returns the
+        # newest row by ``recorded_at``; run after the insert it returns *this*
+        # reading, so elapsed time was always zero and the guard returned 0.0.
+        # The result was a trip odometer permanently stuck at 0 -- invisible in
+        # tests that only asserted "distance > 0 after several readings" would
+        # have caught it, but nothing did until real data was inspected.
+        #
+        # Computing it first costs one extra query on a duplicate message (the
+        # value is then discarded), which is the right trade for an accumulator
+        # that no later reading can repair.
+        distance_delta = await self._distance_delta(trip.id, reading)
+
         # --- (1) idempotent insert -----------------------------------------
         inserted = await self._telemetry.insert_idempotent(
             reading,
@@ -210,7 +224,6 @@ class TelemetryService:
             )
 
         # --- (2) trip roll-ups ---------------------------------------------
-        distance_delta = await self._distance_delta(trip.id, reading)
         await self._trips.apply_telemetry_rollup(
             trip.id,
             distance_delta_meters=distance_delta,
