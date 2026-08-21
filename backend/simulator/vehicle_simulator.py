@@ -135,6 +135,14 @@ class SimulatedVehicle:
     published: int = 0
     _reverse: bool = False
 
+    #: The topic the SERVER says this vehicle publishes to, taken from the
+    #: vehicles API. Using it instead of rebuilding the topic locally means a
+    #: prefix mismatch between backend and device is impossible -- which is a
+    #: silent failure otherwise: everything looks healthy and no telemetry is
+    #: ever received, because the two sides subscribed and published to
+    #: different namespaces.
+    telemetry_topic: str | None = None
+
     #: Distinct per-vehicle sensor bias, so three trucks do not report identical
     #: temperatures to two decimal places — which looks obviously fake on a chart.
     temperature_bias: float = field(default_factory=lambda: random.uniform(-1.5, 1.5))
@@ -342,6 +350,7 @@ class FleetSimulator:
                 base_elevation_m=random.uniform(80.0, 420.0),
                 humidity_pct=random.uniform(40.0, 70.0),
                 active_trip=item.get("active_trip_id") is not None,
+                telemetry_topic=item.get("telemetry_topic"),
             )
             if vehicle.device_code in self._deviate:
                 # Comfortably past the default 150 m threshold so the demo
@@ -355,6 +364,14 @@ class FleetSimulator:
                 f"route={len(coordinates)} pts  active_trip="
                 f"{'yes' if vehicle.active_trip else 'no'}"
             )
+            if vehicle.telemetry_topic:
+                local = self._settings.mqtt_telemetry_topic(str(vehicle.vehicle_id))
+                if vehicle.telemetry_topic != local:
+                    # Not fatal (the server topic wins) but worth surfacing:
+                    # it means the local MQTT_TOPIC_PREFIX disagrees with the
+                    # deployment, so anything else derived from it is wrong.
+                    print(f"[sim]   server topic: {vehicle.telemetry_topic}")
+                    print(f"[sim]   local would be: {local}")
 
     def start_trips(self) -> None:
         """Start a trip for every idle vehicle (``--auto-trip``).
@@ -484,7 +501,12 @@ class FleetSimulator:
 
     def publish(self, vehicle: SimulatedVehicle, payload: dict[str, Any]) -> None:
         assert self._mqtt is not None
-        topic = self._settings.mqtt_telemetry_topic(str(vehicle.vehicle_id))
+        # Server-provided topic first. Falling back to building it locally only
+        # if the API did not supply one, which keeps this working against an
+        # older backend.
+        topic = vehicle.telemetry_topic or self._settings.mqtt_telemetry_topic(
+            str(vehicle.vehicle_id)
+        )
         # QoS 1: at-least-once.  Duplicates are safe because the backend's
         # unique index on (trip_id, message_id) makes the insert idempotent, so
         # at-least-once delivery yields exactly-once persistence.

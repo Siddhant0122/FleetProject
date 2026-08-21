@@ -285,58 +285,89 @@ class TestManagedProviderDatabaseUrls:
         assert "sslmode=require" in settings.alembic_url
 
 
-class TestMqttTopicPrefixValidation:
-    """The prefix is interpolated into a subscription filter, so it must be a
-    legal MQTT topic level.
+class TestMqttTopicPrefixSanitisation:
+    """The prefix must produce a legal MQTT topic filter.
 
-    Regression guard for a production failure: Render's ``generateValue: true``
-    emitted a base64-ish string containing ``+``, which is the MQTT single-level
-    wildcard and must occupy an entire level. paho rejected the filter with a
-    bare ``ValueError: Invalid subscription filter.`` *inside the on_connect
-    callback*, where it propagated nowhere useful — the broker stayed connected,
-    the API reported healthy, and telemetry ingestion was silently dead.
+    History worth keeping: Render's ``generateValue`` emitted base64 containing
+    ``+``, the MQTT single-level wildcard, so paho rejected the subscription
+    inside the on_connect callback -- broker connected, API healthy, ingestion
+    silently dead.
 
-    Validating at boot converts that into one obvious startup error.
+    The first fix *raised* at boot. That turned out to be wrong on a platform
+    where the operator may have no shell and a locked environment editor: an
+    un-bootable deployment is worse than one with a renamed topic namespace. So
+    it now sanitises deterministically and complains loudly, and the API reports
+    each vehicle's real topic via ``telemetry_topic`` so publishers discover it
+    rather than reconstructing it.
     """
 
     @pytest.mark.parametrize(
         "prefix",
         ["fleet-prod-7f3a9c", "fleet_demo", "fleet.demo.1", "ABC123", "a"],
     )
-    def test_safe_prefixes_are_accepted(self, prefix: str) -> None:
+    def test_legal_prefixes_pass_through_untouched(self, prefix: str) -> None:
         assert make_settings(MQTT_TOPIC_PREFIX=prefix).MQTT_TOPIC_PREFIX == prefix
 
     @pytest.mark.parametrize(
-        ("prefix", "why"),
+        ("prefix", "expected"),
         [
-            ("aB3+xY9z", "single-level wildcard"),
-            ("aB3#xY9z", "multi-level wildcard"),
-            ("aB3/xY9z", "level separator"),
-            ("has space", "whitespace"),
-            ("", "empty"),
-            ("   ", "whitespace only"),
+            ("aB3+xY9z", "aB3-xY9z"),          # single-level wildcard
+            ("aB3#xY9z", "aB3-xY9z"),          # multi-level wildcard
+            ("aB3/xY9z", "aB3-xY9z"),          # level separator
+            ("has space", "has-space"),
+            ("a++b", "a-b"),                    # runs collapse
+            ("+lead+", "lead"),                 # edges trimmed
         ],
     )
-    def test_unsafe_prefixes_are_refused_at_boot(self, prefix: str, why: str) -> None:
-        with pytest.raises(ValueError, match="MQTT_TOPIC_PREFIX"):
-            make_settings(MQTT_TOPIC_PREFIX=prefix)
+    def test_illegal_characters_are_replaced(self, prefix: str, expected: str) -> None:
+        assert make_settings(MQTT_TOPIC_PREFIX=prefix).MQTT_TOPIC_PREFIX == expected
 
-    def test_the_resulting_filter_is_one_paho_accepts(self) -> None:
+    @pytest.mark.parametrize("prefix", ["", "   ", "+++", "///", "###"])
+    def test_unusable_prefixes_fall_back_to_a_default(self, prefix: str) -> None:
+        """Never empty: an empty prefix would produce '/telemetry/+', which is
+        legal but silently shares a namespace with every other such deployment.
+        """
+        assert make_settings(MQTT_TOPIC_PREFIX=prefix).MQTT_TOPIC_PREFIX == "fleet-default"
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "fleet-prod-7f3a9c",
+            "VxKKY+KoRoXwOW+B10P+YXQ8f8yFJLPElDtwuW28DJ8=",  # the real failure
+            "a/b#c",
+            "",
+            "+++",
+        ],
+    )
+    def test_the_resulting_filter_is_always_one_paho_accepts(self, prefix: str) -> None:
         """The assertion that actually matters.
 
-        Checking the characters alone would not prove the filter is valid; this
-        hands the built topic to paho itself, which is what rejected it in
-        production.
+        Checking characters alone would not prove the filter is valid; this hands
+        the built topic to paho, which is what rejected it in production.
         """
         import paho.mqtt.client as mqtt
 
-        settings = make_settings(MQTT_TOPIC_PREFIX="fleet-prod-7f3a9c")
+        settings = make_settings(MQTT_TOPIC_PREFIX=prefix)
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        # Raises ValueError for an invalid filter; the connection state is
-        # irrelevant because validation happens before any network use.
         client.subscribe(settings.mqtt_telemetry_topic_wildcard, qos=1)
 
-    def test_a_generated_looking_value_would_have_been_caught(self) -> None:
-        """The specific shape that broke production."""
-        with pytest.raises(ValueError, match="MQTT_TOPIC_PREFIX"):
-            make_settings(MQTT_TOPIC_PREFIX="k3Jd+2fLm9Qp/xR7")
+    def test_sanitisation_is_deterministic(self) -> None:
+        """Two processes given the same bad value must agree, or the backend and
+        the publisher end up on different topics.
+        """
+        bad = "VxKKY+KoRoXwOW/B10P#YXQ8"
+        first = make_settings(MQTT_TOPIC_PREFIX=bad).MQTT_TOPIC_PREFIX
+        second = make_settings(MQTT_TOPIC_PREFIX=bad).MQTT_TOPIC_PREFIX
+        assert first == second
+
+    def test_publish_and_subscribe_topics_share_the_prefix(self) -> None:
+        """The subscribe wildcard must actually match the publish topic."""
+        import paho.mqtt.client as mqtt
+
+        settings = make_settings(MQTT_TOPIC_PREFIX="aB3+xY9z")
+        published = settings.mqtt_telemetry_topic(
+            "11111111-1111-4111-8111-111111111111"
+        )
+        assert mqtt.topic_matches_sub(
+            settings.mqtt_telemetry_topic_wildcard, published
+        )

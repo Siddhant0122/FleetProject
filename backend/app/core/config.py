@@ -171,38 +171,46 @@ class Settings(BaseSettings):
 
     @field_validator("MQTT_TOPIC_PREFIX")
     @classmethod
-    def _validate_mqtt_topic_prefix(cls, value: str) -> str:
-        """Reject anything that cannot appear in an MQTT topic filter.
+    def _sanitise_mqtt_topic_prefix(cls, value: str) -> str:
+        """Coerce the prefix into something legal for an MQTT topic filter.
 
         The prefix is interpolated into a subscription filter
-        (``<prefix>/telemetry/+``). MQTT reserves ``+`` (single-level wildcard)
-        and ``#`` (multi-level wildcard), and each must occupy an *entire* level
-        -- so a prefix containing either produces an invalid filter that paho
-        refuses with a bare ``ValueError: Invalid subscription filter.``
+        (``<prefix>/telemetry/+``). MQTT reserves ``+`` and ``#`` as wildcards,
+        each of which must occupy an entire level, so a prefix containing either
+        produces a filter paho rejects with ``Invalid subscription filter``.
 
-        That failure used to surface inside the on_connect callback at runtime:
-        the API came up healthy, the broker connected, and telemetry ingestion
-        was silently dead because the subscribe never succeeded. This check moves
-        it to boot, where it is one obvious error instead of a working-looking
-        deployment that ingests nothing.
+        This originally *raised*, on the reasoning that failing fast beats
+        booting with a broken ingestion path. That was the wrong call in
+        practice, for a reason worth recording: platforms that auto-generate
+        secrets (Render ``generateValue``) emit base64, which contains ``+`` and
+        ``/`` -- and on a free tier there may be no shell and a locked
+        environment editor, so the operator cannot necessarily fix the value.
+        Refusing to boot then means a permanently dead deployment, which is
+        strictly worse than a running one with a renamed topic namespace.
 
-        Concretely: a platform that auto-generates this value (Render
-        ``generateValue: true``) can emit base64-ish output containing ``+`` or
-        ``/``, which is exactly how this was found.
+        So: sanitise deterministically and complain loudly. The effective prefix
+        is logged at WARNING when it differs from the input, and the API reports
+        each vehicle's real topic via ``telemetry_topic`` -- so a publisher
+        discovers the correct topic from the server instead of having to
+        reconstruct it and hope the two agree.
         """
-        prefix = value.strip()
-        if not prefix:
-            raise ValueError("MQTT_TOPIC_PREFIX must not be empty")
-        illegal = {ch for ch in prefix if not (ch.isalnum() or ch in "-_.")}
-        if illegal:
-            raise ValueError(
-                "MQTT_TOPIC_PREFIX may only contain letters, digits, '-', '_' "
-                f"and '.'; found {sorted(illegal)!r}. MQTT reserves '+' and '#' "
-                "as wildcards and '/' as the level separator, so any of those "
-                "makes the subscription filter invalid. Do not auto-generate "
-                "this value: pick something like 'fleet-prod-7f3a9c'."
+        raw = (value or "").strip()
+        cleaned = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in raw)
+        cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-.")
+        if not cleaned:
+            cleaned = "fleet-default"
+        if cleaned != raw:
+            # print, not logger: this runs during Settings construction, which
+            # happens before configure_logging() has installed a handler.
+            print(
+                f"[config] WARNING: MQTT_TOPIC_PREFIX {raw!r} is not a legal MQTT "
+                f"topic level (MQTT reserves '+' and '#' as wildcards and '/' as "
+                f"the separator). Using {cleaned!r} instead. Every publisher must "
+                f"use this same effective value; the API reports it per vehicle as "
+                f"telemetry_topic.",
+                flush=True,
             )
-        return prefix
+        return cleaned
 
     @field_validator("MQTT_QOS")
     @classmethod
