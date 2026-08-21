@@ -123,6 +123,10 @@ services:
       # In-process MQTT consumer and email worker. Correct for one replica; read
       # the horizontal-scaling section of the README before scaling this service.
       RUN_WORKERS: "true"
+      # The dedicated migrate service above owns migrations, so the entrypoint
+      # must not also run them. One owner, not two -- which is the same rule that
+      # applies past one replica on any platform.
+      RUN_MIGRATIONS: "false"
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:

@@ -50,11 +50,20 @@ services:
     dockerContext: ./backend
     plan: free
     healthCheckPath: /health
+    # No dockerCommand: the image starts itself via docker-entrypoint.sh, which
+    # runs migrations then execs uvicorn on $PORT.
+    #
+    # A compound dockerCommand does NOT work here. Render passes the value
+    # through its own shell before the container sees it, so
+    #   sh -c "alembic upgrade head && exec uvicorn ..."
+    # lost its quoting and the container tried to execute the whole string as a
+    # single program name, exiting 127 with sh: not found.
+    #
+    # Migrations run in the entrypoint because free instances have no
+    # preDeployCommand. That is safe at ONE replica only. Past one, set
+    # RUN_MIGRATIONS=false here and migrate from a preDeployCommand (paid) or a
+    # one-off job, so N replicas do not race on the alembic_version row.
 
-    # Free tier: migrate, then serve. One replica only.
-    # Paid tier: remove the alembic prefix and uncomment preDeployCommand.
-    dockerCommand: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'"
-    # preDeployCommand: alembic upgrade head
 
     envVars:
       # --- injected by Render ---------------------------------------------

@@ -54,6 +54,10 @@ COPY --chown=fleet:fleet . .
 # Non-root. A container process that does not need to write to the filesystem or
 # bind a privileged port has no reason to be root, and this is the single
 # cheapest container hardening measure there is.
+# Executable bit set as root, before dropping privileges. The script itself
+# arrived with the source via COPY above.
+RUN chmod +x /app/docker-entrypoint.sh
+
 USER fleet
 
 # Documentation only. The platform-assigned ${PORT} is what actually gets
@@ -70,11 +74,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # workers: uvicorn --workers forks processes that would each start their own MQTT
 # consumer and email worker inside one container, which is both wasteful and
 # harder to reason about than N single-purpose containers.
-# Shell form so ${PORT} expands. Render, Fly, Heroku and Cloud Run all
-# assign the port through the environment; a hardcoded 8000 means the
-# platform health check hits a closed port and the deploy fails with no
-# useful error. Defaults to 8000 so a plain `docker run` still works.
-# `exec` so uvicorn is PID 1 and receives SIGTERM directly -- otherwise
-# the shell swallows it and the container is SIGKILLed after the grace
-# period, losing the in-flight telemetry queue drain.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips '*'"]
+
+# The image knows how to start itself: migrate, then exec uvicorn on ${PORT}.
+#
+# An entrypoint script rather than a compound CMD or a platform-specific start
+# command. Render passes its dockerCommand through its own shell first, which
+# consumed the quoting of a nested sh -c and left the container trying to
+# execute the entire string as one program name -- exit 127, not found. Putting
+# the logic in a file removes the platform shell from the path entirely, and
+# means local, Render, Fly and CI all use an identical start sequence.
+CMD ["/app/docker-entrypoint.sh"]

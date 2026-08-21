@@ -1,0 +1,20 @@
+# Normalise text in the repository, and let Git pick the working-tree ending.
+* text=auto
+
+# Shell scripts MUST be LF, always.
+#
+# A CRLF shebang makes the kernel look for an interpreter literally named
+# "/bin/sh\r", and the container fails with "not found" and exit 127 — the same
+# symptom as a missing binary, which makes it genuinely hard to diagnose. Without
+# this rule, `core.autocrlf=true` on a Windows clone silently reintroduces it.
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Binary: never touch.
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff binary
+*.woff2 binary
