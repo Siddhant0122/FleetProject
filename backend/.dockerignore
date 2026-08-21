@@ -1,0 +1,21 @@
+# Keep the build context small and free of anything secret.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Never ship real configuration into an image.
+.env
+.env.*
+!.env.example
+
+.git/
+.gitignore
+*.md
+!README.md
+tests/

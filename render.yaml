@@ -1,0 +1,165 @@
+# =============================================================================
+# Render blueprint.  Render -> Blueprints -> New Blueprint Instance, pointed at
+# this repository.
+#
+# READ FIRST — three things Render does not give you
+# --------------------------------------------------
+# 1. NO MQTT BROKER. Render has no MQTT product, so telemetry ingestion needs an
+#    external broker. Point MQTT_BROKER at a managed one (HiveMQ Cloud and EMQX
+#    Cloud both have free tiers), or at broker.emqx.io for a throwaway demo.
+#    broker.emqx.io is public and unauthenticated: anyone can read your fleet
+#    positions and publish forged telemetry. The backend validates every payload
+#    and resolves the owning organization from PostgreSQL regardless, so this is
+#    not a data-integrity hole — but it is a confidentiality one, and it is not
+#    acceptable for real customer data.
+#
+# 2. FREE WEB SERVICES SPIN DOWN after ~15 minutes idle. That terminates every
+#    WebSocket, so the live map stops until someone reloads, and adds a ~30s cold
+#    start. Use a paid instance for anything demoed live.
+#
+# 3. NO preDeployCommand ON FREE INSTANCES, so migrations run from the start
+#    command below. Safe at one replica; NOT safe beyond that, because N
+#    replicas racing `alembic upgrade` contend on the alembic_version row. Past
+#    one replica, switch to preDeployCommand (paid) and drop it from the start
+#    command. Both variants are shown.
+# =============================================================================
+
+databases:
+  - name: fleet-db
+    databaseName: fleet
+    user: fleet
+    postgresMajorVersion: "16"
+    plan: free
+
+services:
+  # Redis-compatible store: live WebSocket fan-out, alert email queue, rate
+  # limiting, idempotency.
+  #
+  # noeviction is required, not a preference: silently evicting a queued alert
+  # email or a rate-limit window under memory pressure is worse than failing.
+  - type: keyvalue
+    name: fleet-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  - type: web
+    name: fleet-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: free
+    healthCheckPath: /health
+
+    # Free tier: migrate, then serve. One replica only.
+    # Paid tier: remove the alembic prefix and uncomment preDeployCommand.
+    dockerCommand: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'"
+    # preDeployCommand: alembic upgrade head
+
+    envVars:
+      # --- injected by Render ---------------------------------------------
+      # Arrives as postgresql:// ; Settings normalises it to +asyncpg for the
+      # app and +psycopg for Alembic (app/core/config.py::_with_driver).
+      - key: DATABASE_URL
+        fromDatabase:
+          name: fleet-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: fleet-redis
+          type: keyvalue
+          property: connectionString
+
+      # --- generated once, stable across deploys --------------------------
+      - key: JWT_SECRET
+        generateValue: true
+      # Namespaces MQTT topics. Critical on a shared public broker: without a
+      # unique prefix you read, and are polluted by, every other deployment.
+      - key: MQTT_TOPIC_PREFIX
+        generateValue: true
+
+      # --- runtime --------------------------------------------------------
+      # production enables the strict boot checks (real JWT secret, no wildcard
+      # CORS) and disables /docs.
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_JSON
+        value: "true"
+      - key: RUN_WORKERS
+        value: "true"
+
+      # --- MQTT: set these to your broker ---------------------------------
+      # sync:false means Render prompts for the value instead of storing it in
+      # git.
+      - key: MQTT_BROKER
+        sync: false
+      - key: MQTT_PORT
+        value: "8883"
+      - key: MQTT_TLS_ENABLED
+        value: "true"
+      - key: MQTT_USERNAME
+        sync: false
+      - key: MQTT_PASSWORD
+        sync: false
+
+      # --- email ----------------------------------------------------------
+      # console renders the alert email into the service log, which is enough to
+      # demonstrate deviation alerting with no SMTP account. Switch to smtp and
+      # set SMTP_HOST for real delivery; production refuses to boot with
+      # EMAIL_PROVIDER=smtp and no host, which is deliberate.
+      - key: EMAIL_PROVIDER
+        value: console
+      - key: EMAIL_FROM
+        value: alerts@example.com
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+
+      # --- CORS -----------------------------------------------------------
+      # Must be the deployed frontend origin, e.g.
+      # https://fleet-frontend.onrender.com
+      # A wildcard is rejected at boot in production.
+      - key: CORS_ALLOW_ORIGINS
+        sync: false
+
+      # --- seeding --------------------------------------------------------
+      # Used by `python -m scripts.seed --admin-only --force`, run once from the
+      # Render shell after the first deploy. The seeder refuses to create the
+      # demo tenants in production even with --force.
+      - key: SEED_SUPER_ADMIN_EMAIL
+        sync: false
+      - key: SEED_SUPER_ADMIN_PASSWORD
+        sync: false
+
+  # Frontend is a STATIC SITE, not a web service. VITE_* values are inlined at
+  # BUILD time — a Vite bundle reads no environment at run time — so changing the
+  # API URL needs a rebuild, not a restart.
+  - type: web
+    name: fleet-frontend
+    runtime: static
+    buildCommand: cd frontend && npm ci && npm run build
+    staticPublishPath: ./frontend/dist
+    envVars:
+      # e.g. https://fleet-api.onrender.com
+      - key: VITE_API_BASE_URL
+        sync: false
+      # wss:// not ws:// — the page is served over HTTPS and browsers block
+      # mixed-content WebSockets.
+      - key: VITE_WS_BASE_URL
+        sync: false
+    routes:
+      # SPA history fallback. Without it, refreshing /trips/<uuid> 404s because
+      # no such file exists on disk.
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /index.html
+        name: Cache-Control
+        value: no-cache

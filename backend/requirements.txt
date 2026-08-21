@@ -1,0 +1,29 @@
+# ---- Web / API ----------------------------------------------------------
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20        # multipart parsing for KML route upload
+
+# ---- Validation / settings ---------------------------------------------
+pydantic==2.10.5
+pydantic-settings==2.7.1
+email-validator==2.2.0
+
+# ---- Persistence -------------------------------------------------------
+SQLAlchemy[asyncio]==2.0.36
+asyncpg==0.30.0                 # async PostgreSQL driver (app runtime)
+psycopg[binary]==3.2.3          # sync driver, used by Alembic only
+alembic==1.14.0
+
+# ---- Infrastructure ----------------------------------------------------
+redis==5.2.1                    # asyncio client: pub/sub, streams, rate limit
+paho-mqtt==2.1.0                # MQTT ingestion client
+
+# ---- Security ----------------------------------------------------------
+PyJWT==2.10.1
+bcrypt==4.2.1
+defusedxml==0.7.1               # XXE/billion-laughs-safe KML parsing
+
+# ---- Test --------------------------------------------------------------
+pytest==8.3.4
+pytest-asyncio==0.25.2
+httpx==0.28.1

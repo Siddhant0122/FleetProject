@@ -1,0 +1,181 @@
+# =============================================================================
+# Local development stack.  `docker compose up` is the only command needed.
+#
+# On the MQTT broker choice
+# -------------------------
+# The brief specifies broker.emqx.io. A LOCAL mosquitto is included and is the
+# default here, with the public broker available by changing one variable:
+#
+#   * broker.emqx.io is a shared public broker with no authentication. Anyone can
+#     subscribe to our topics and read fleet positions, and anyone can publish
+#     forged telemetry to them. For a demo that is acceptable; for anything
+#     resembling production it is not.
+#   * Depending on it makes local development and the test suite require internet
+#     access and share a topic namespace with every other user of that broker.
+#
+# To use the public broker instead, set MQTT_BROKER=broker.emqx.io and a unique
+# MQTT_TOPIC_PREFIX in .env. The application code is identical — that is the
+# point of the broker being configuration.
+#
+# The backend treats every payload as untrusted regardless of which broker is in
+# use (see app/domain/telemetry/reading.py), so switching does not change the
+# trust model.
+# =============================================================================
+
+name: fleet-telemetry
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fleet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fleet}
+      POSTGRES_DB: ${POSTGRES_DB:-fleet}
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    ports:
+      # Exposed so the test suite and psql can reach it from the host.
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Creates the separate database the test suite uses, so running tests never
+      # truncates development data.
+      - ./infra/postgres/init-test-db.sh:/docker-entrypoint-initdb.d/10-init-test-db.sh:ro
+    healthcheck:
+      # pg_isready with the real user and database: the default check passes
+      # while PostgreSQL is still initialising, which lets dependents start too
+      # early and then crash on connect.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fleet} -d ${POSTGRES_DB:-fleet}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # appendonly for the email stream: a Redis restart must not lose queued alert
+    # emails. Telemetry pub/sub is loss-tolerant by design, but the stream is
+    # not, and this instance carries both.
+    #
+    # noeviction rather than allkeys-lru: silently evicting a queued email or a
+    # rate-limit window under memory pressure would be worse than failing loudly.
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy noeviction
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      - "${MQTT_PORT_HOST:-1883}:1883"
+    volumes:
+      - ./infra/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+    healthcheck:
+      # A real publish, because a TCP probe passes on a broker that is accepting
+      # connections and then refusing them.
+      test: ["CMD-SHELL", "mosquitto_pub -h localhost -t healthcheck -m ok -q 0 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Migrations run as their own one-shot service rather than from the backend
+  # entrypoint. With N backend replicas, N concurrent `alembic upgrade` runs race
+  # on the alembic_version row; as a separate service it runs exactly once and
+  # the API only starts after it has succeeded.
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-fleet}:${POSTGRES_PASSWORD:-fleet}@postgres:5432/${POSTGRES_DB:-fleet}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-fleet}:${POSTGRES_PASSWORD:-fleet}@postgres:5432/${POSTGRES_DB:-fleet}
+      REDIS_URL: redis://redis:6379/0
+      MQTT_BROKER: ${MQTT_BROKER:-mosquitto}
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      # In-process MQTT consumer and email worker. Correct for one replica; read
+      # the horizontal-scaling section of the README before scaling this service.
+      RUN_WORKERS: "true"
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # VITE_* variables are baked in at BUILD time — a Vite bundle is static
+        # files, so nothing reads the environment at runtime. Changing the API URL
+        # requires a rebuild, which is why these are build args.
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+        VITE_WS_BASE_URL: ${VITE_WS_BASE_URL:-ws://localhost:8000}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      - backend
+
+  # Opt-in: `docker compose --profile simulator up`. Kept out of the default set
+  # so a reviewer can start the platform and see an empty dashboard before
+  # deciding to generate traffic.
+  simulator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command:
+      - python
+      - -m
+      - simulator.vehicle_simulator
+      - --api
+      - http://backend:8000
+      - --auto-trip
+    env_file: [.env]
+    environment:
+      MQTT_BROKER: ${MQTT_BROKER:-mosquitto}
+      MQTT_PORT: ${MQTT_PORT:-1883}
+    depends_on:
+      backend:
+        condition: service_started
+    profiles: ["simulator"]
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  mosquitto_data:
